@@ -619,6 +619,8 @@ other flags.
 
 | Page | Status | What happened | What to do |
 | --- | --- | --- | --- |
+| **Sign-in pending** | 200 | The authenticated account is on the approval waitlist | Keep the tab open. An admin can approve the account under **Pending approvals**, then the user can select **Continue** |
+| **Sign-in expired** | 410 on Continue | The waiting tab can no longer resume this sign-in | Start a new connection from the original client |
 | **Sign-in failed** | 403 | One of: unknown login state, the upstream exchange was refused, the identity token failed verification, or the human is not in the principals file | **The page never says which.** The reason is in the log. `grep` the log at the request's timestamp |
 | `this consent form does not belong to a login in flight` | 403 | The form's `csrf` does not match the login | The human reloaded an old page, or two logins raced. Start again |
 | `this consent could not be recorded` | 400 | The login expired (ten minutes), was already used, the approved scope was never offered, or nothing was ticked | Start again. If it recurs immediately, check the clock |
@@ -748,14 +750,14 @@ names scope failures; the missing-tool case above never produces one, because
 
 ## 9. The limits
 
-Six endpoints answer an anonymous caller, because the specifications say they
-must. Each is bounded per peer address, in a fixed one-minute window:
+The following OAuth routes have per-peer limits in a fixed one-minute window:
 
 | Endpoint | Requests per minute per peer |
 | --- | --- |
 | `POST /oauth/register` | 20 |
 | `GET /oauth/authorize` | 60 |
 | `GET /oauth/callback` | 60 |
+| `POST /oauth/pending/status` and `POST /oauth/continue` | 120 shared |
 | `POST /oauth/consent` | 60 |
 | `POST /oauth/token` | 60 (shared with `/oauth/revoke`) |
 | `POST /oauth/revoke` | 60 (shared with `/oauth/token`) |
@@ -798,10 +800,9 @@ Seven things to know before you tune anything:
   bucket. The log line names the key it used, so it is also how you check —
   `[2001:0db8:0000:0000:0000:0000:0000:0002]` logs as `peer=2001:db8::2`.
 
-One more limiter count for the record: there are **five** limiters behind the
-six endpoints, because `/oauth/token` and `/oauth/revoke` share one. At 8192
-addresses each that is about 3.5 MiB of memory in the worst case, and the maps
-are emptied every minute.
+The status and continuation routes share one counter. The waiting page checks
+every five seconds, and honors the server’s retry delay. Its counter is
+independent of the login, consent, and credential counters.
 
 These bound **how many** requests arrive. The size of one request is bounded
 separately and always: 256-byte client name, 8 redirect URIs, 2048-byte URL,

@@ -218,6 +218,45 @@ pub fn destination(redirect_uri: &str) -> &str {
     authority
 }
 
+const THEME: &str = include_str!("oauth.css");
+
+/// Display the authenticated account while its approval is pending.
+pub fn pending_page(name: &str, ticket: &str) -> String {
+    let controls = render(
+        include_str!("pending_controls.html"),
+        &[
+            ("name", &escape_html(name)),
+            ("ticket", &escape_html(ticket)),
+        ],
+    );
+    pending_notice(
+        "Sign-in pending",
+        "Waiting for administrator approval.",
+        &controls,
+    )
+}
+
+/// A browser with a spent or expired continuation must restart in the client.
+pub fn expired_pending_page() -> String {
+    pending_notice(
+        "Sign-in expired",
+        "Start a new sign-in from the app that brought you here.",
+        "",
+    )
+}
+
+fn pending_notice(title: &str, message: &str, controls: &str) -> String {
+    render(
+        include_str!("pending.html"),
+        &[
+            ("theme", THEME),
+            ("title", title),
+            ("message", message),
+            ("controls", controls),
+        ],
+    )
+}
+
 /// The consent page for one login.
 ///
 /// `offered` is the set from [`offered`]; every other argument is text.
@@ -240,6 +279,7 @@ pub fn page(
     render(
         PAGE,
         &[
+            ("theme", THEME),
             ("client_name", &escape_html(client_name)),
             ("principal_label", &escape_html(principal_label)),
             ("destination", &escape_html(destination(redirect_uri))),

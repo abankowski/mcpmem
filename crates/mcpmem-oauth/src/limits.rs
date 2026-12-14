@@ -45,6 +45,10 @@ pub const REGISTER_PER_WINDOW: u32 = 20;
 /// caller and still bounds a loop.
 pub const LOGIN_PER_WINDOW: u32 = 60;
 
+/// Waiting tabs poll every five seconds. A separate budget leaves room for
+/// several tabs behind one peer without consuming the ordinary login budget.
+pub const PENDING_PER_WINDOW: u32 = 120;
+
 /// The most peers one limiter counts inside one window.
 ///
 /// A bound on memory, and the reason [`RateLimiter`] counts against a shared
@@ -64,10 +68,10 @@ pub const LOGIN_PER_WINDOW: u32 = 60;
 /// slot is `size_of::<(Box<str>, u32)>() == 24` plus one control byte. So the
 /// table is 16384 × 25 = **400 KiB**, and the key text 8192 × 39 =
 /// **312 KiB**, or 120 KiB when every key is a four-byte address. Call it
-/// **0.7 MiB for one limiter**. [`Limits`] holds **five** — `register`,
-/// `authorize`, `callback`, `consent`, and the `credential` one that the
+/// **0.7 MiB for one limiter**. [`Limits`] holds **six** — `register`,
+/// `authorize`, `callback`, `pending`, `consent`, and the `credential` one that the
 /// token and revocation endpoints share — so the worst case is about
-/// **3.5 MiB**, and about 2.5 MiB when every key is a four-byte address. Each
+/// **4.2 MiB**, and about 3 MiB when every key is a four-byte address. Each
 /// map is emptied every minute.
 ///
 /// **A caller that could put arbitrary text in a key would falsify all of
@@ -214,6 +218,8 @@ pub struct Limits {
     /// call the upstream provider. It gets its own budget rather than sharing
     /// `authorize`'s, so a loop here cannot stop a human starting a login.
     pub callback: RateLimiter,
+    /// Polling and continuing an already authenticated waitlisted browser.
+    pub pending: RateLimiter,
     /// `POST /oauth/consent`. Bounded because a form carrying the wrong token
     /// is refused *and* leaves the login row in place, so a guess costs the
     /// guesser nothing and may be retried.
@@ -231,6 +237,7 @@ impl Limits {
             authorize: RateLimiter::per_window(LOGIN_PER_WINDOW),
             callback: RateLimiter::per_window(LOGIN_PER_WINDOW),
             consent: RateLimiter::per_window(LOGIN_PER_WINDOW),
+            pending: RateLimiter::per_window(PENDING_PER_WINDOW),
             credential: RateLimiter::per_window(LOGIN_PER_WINDOW),
         }
     }

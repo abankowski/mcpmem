@@ -386,13 +386,15 @@ async fn admin_delete_principal(
     // A registry commit error after the runtime delete cannot restore that
     // row across the two SQLite files. Return the registry error in that case.
     let revoked = match state.registry.with_human_access_cleanup(&stable_id, || {
-        let revoked = oauth
-            .revoke_principal(&stable_id)
-            .map_err(|error| Box::new(oauth_store_failure(error)))?;
-        oauth
-            .with_principals(|s| s.delete(&iss, &sub))
-            .map_err(|error| Box::new(store_failure(error)))?;
-        Ok::<_, Box<Response>>(revoked)
+        oauth.cancel_waiting_after(&iss, &sub, || {
+            let revoked = oauth
+                .revoke_principal(&stable_id)
+                .map_err(|error| Box::new(oauth_store_failure(error)))?;
+            oauth
+                .with_principals(|s| s.delete(&iss, &sub))
+                .map_err(|error| Box::new(store_failure(error)))?;
+            Ok::<_, Box<Response>>(revoked)
+        })
     }) {
         Ok(Ok(revoked)) => revoked,
         Ok(Err(response)) => return *response,
@@ -508,10 +510,15 @@ async fn admin_dismiss_waitlist(
     let Some((iss, sub)) = key_of_id(&id) else {
         return not_found();
     };
-    match oauth.with_principals(|s| s.dismiss_waitlist(&iss, &sub)) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => not_found(),
-        Err(e) => store_failure(e),
+    match oauth.cancel_waiting_after(&iss, &sub, || {
+        match oauth.with_principals(|s| s.dismiss_waitlist(&iss, &sub)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Box::new(not_found())),
+            Err(e) => Err(Box::new(store_failure(e))),
+        }
+    }) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(response) => *response,
     }
 }
 

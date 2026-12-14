@@ -10,6 +10,9 @@ This entry lists every change since that snapshot. The version line restarts at
 
 ## Next release
 
+- The OAuth waiting page picks up administrator approval and lets the user
+  continue to the original app’s consent screen in the same tab.
+
 - `mcpmem service install --config PATH` and `mcpmem service uninstall`
   manage a systemd service under the current Linux user account.
 - `mcpmem service status` checks whether the installed user service is enabled
