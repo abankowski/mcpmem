@@ -1033,20 +1033,36 @@ async fn the_admin_redirect_keeps_a_public_url_path_prefix() {
     );
 }
 
+struct PendingSignIn {
+    ticket: String,
+    client_id: String,
+}
+
+fn form_field<'a>(page: &'a str, name: &str) -> &'a str {
+    let field = format!("name=\"{name}\" value=\"");
+    page.split_once(&field)
+        .unwrap_or_else(|| panic!("missing {name} field"))
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+}
+
 /// Register a waitlist-test client and walk one login that lands on the
 /// pending page, the way Task 6's first test does. The caller then holds the
 /// waitlist row for sub-1.
 async fn walk_unknown_human_into_pending(
     idp: &support::fake_idp::FakeIdp,
     server: &support::Server,
-) {
+) -> PendingSignIn {
     let client_id = support::flow::register(
         server,
         "waitlist-test",
         &format!("{}/cb", support::PUBLIC_URL),
     )
     .await;
-    let params = authorize_params(&client_id);
+    let mut params = authorize_params(&client_id);
+    params.iter_mut().find(|(k, _)| *k == "scope").unwrap().1 = "graph-read graph-write".into();
     let res = server
         .request(
             Request::get(format!(
@@ -1070,11 +1086,41 @@ async fn walk_unknown_human_into_pending(
         )
         .await;
     assert_eq!(hop.status(), StatusCode::OK, "pending page, not a refusal");
+    assert_eq!(support::header(&hop, "cache-control"), "no-store");
     let text = support::flow::body_text(hop).await;
     assert!(
         text.contains("Sign-in pending"),
         "pending page names the state"
     );
+    PendingSignIn {
+        ticket: form_field(&text, "ticket").to_owned(),
+        client_id,
+    }
+}
+
+async fn post_fields(
+    server: &support::Server,
+    path: &str,
+    fields: &[(&str, &str)],
+) -> axum::response::Response {
+    server
+        .request(
+            Request::post(path)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(support::flow::query_string(fields)))
+                .unwrap(),
+        )
+        .await
+}
+
+async fn pending_request(
+    server: &support::Server,
+    path: &str,
+    ticket: &str,
+) -> axum::response::Response {
+    let res = post_fields(server, path, &[("ticket", ticket)]).await;
+    assert_eq!(support::header(&res, "cache-control"), "no-store");
+    res
 }
 
 /// The one waitlist entry of `server`.
@@ -1103,7 +1149,15 @@ async fn waitlist_approve_promotes_and_dismiss_discards() {
     let server = support::server(Some(config), support::Scopes::all(), None).await;
     let token = support::flow::plant_admin_token(&server);
 
-    walk_unknown_human_into_pending(&idp, &server).await;
+    let PendingSignIn { ticket, client_id } = walk_unknown_human_into_pending(&idp, &server).await;
+    let status = pending_request(&server, "/oauth/pending/status", &ticket).await;
+    assert_eq!(support::json(status).await["status"], "pending");
+    let premature = pending_request(&server, "/oauth/continue", &ticket).await;
+    assert!(
+        support::flow::body_text(premature)
+            .await
+            .contains("Sign-in pending")
+    );
     assert_eq!(support::flow::count_rows(&server, "principal_waitlist"), 1);
 
     let entry = waitlist_entry(&server, &token).await;
@@ -1128,6 +1182,61 @@ async fn waitlist_approve_promotes_and_dismiss_discards() {
         0,
         "approve consumes the row"
     );
+
+    let status = pending_request(&server, "/oauth/pending/status", &ticket).await;
+    assert_eq!(support::json(status).await["status"], "ready");
+    let (a, b) = tokio::join!(
+        pending_request(&server, "/oauth/continue", &ticket),
+        pending_request(&server, "/oauth/continue", &ticket)
+    );
+    let (continued, duplicate) = if a.status().is_success() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(continued.status(), StatusCode::OK);
+    assert_eq!(duplicate.status(), StatusCode::GONE);
+    let form = support::flow::body_text(continued).await;
+    assert!(form.contains("waitlist-test") && form.contains("name=\"scope\" value=\"graph-read\""));
+    assert!(!form.contains("name=\"scope\" value=\"graph-write\""));
+    assert_eq!(support::flow::count_rows(&server, "oauth_code"), 0);
+    let redirect = post_fields(
+        &server,
+        "/oauth/consent",
+        &[
+            ("state", form_field(&form, "state")),
+            ("csrf", form_field(&form, "csrf")),
+            ("scope", "graph-read"),
+        ],
+    )
+    .await;
+    assert_eq!(redirect.status(), StatusCode::FOUND);
+    let location = support::header(&redirect, "location");
+    let redirect_uri = format!("{}/cb", support::PUBLIC_URL);
+    let url = url::Url::parse(&location).unwrap();
+    assert_eq!(url.as_str().split_once('?').unwrap().0, redirect_uri);
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| key == "state" && value == "st")
+    );
+    let code = support::flow::code_from(&location);
+    let token = post_fields(
+        &server,
+        "/oauth/token",
+        &[
+            ("grant_type", "authorization_code"),
+            ("client_id", &client_id),
+            ("redirect_uri", &redirect_uri),
+            ("code", &code),
+            ("code_verifier", support::flow::CODE_VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(token.status(), StatusCode::OK);
+    let replay = pending_request(&server, "/oauth/continue", &ticket).await;
+    assert_eq!(replay.status(), StatusCode::GONE);
+    let status = pending_request(&server, "/oauth/pending/status", &ticket).await;
+    assert_eq!(support::json(status).await["status"], "expired");
 
     // The promoted sub-1 now logs in normally: consent page, not pending.
     let client_id = support::flow::register(
@@ -1188,7 +1297,7 @@ async fn waitlist_dismiss_discards_without_promoting() {
     let server = support::server(Some(config), support::Scopes::all(), None).await;
     let token = support::flow::plant_admin_token(&server);
 
-    walk_unknown_human_into_pending(&idp, &server).await;
+    let pending = walk_unknown_human_into_pending(&idp, &server).await;
     let entry = waitlist_entry(&server, &token).await;
     let id = entry["id"].as_str().unwrap().to_owned();
 
@@ -1211,4 +1320,70 @@ async fn waitlist_dismiss_discards_without_promoting() {
         0,
         "dismiss must not create a principal"
     );
+    let fresh = walk_unknown_human_into_pending(&idp, &server).await;
+    let approve = || {
+        server.request(
+            Request::post(format!("/ui/api/waitlist/{id}/approve"))
+                .header(header::AUTHORIZATION, bearer(&token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"scopes":["graph-read"]}"#))
+                .unwrap(),
+        )
+    };
+    assert_eq!(approve().await.status(), StatusCode::CREATED);
+    // No poll in the old tab between dismissal and re-approval.
+    let old = pending_request(&server, "/oauth/continue", &pending.ticket).await;
+    assert_eq!(old.status(), StatusCode::GONE);
+    let status = pending_request(&server, "/oauth/pending/status", &fresh.ticket).await;
+    assert_eq!(support::json(status).await["status"], "ready");
+
+    let deleted = server
+        .request(
+            Request::delete(format!("/ui/api/principals/{id}"))
+                .header(header::AUTHORIZATION, bearer(&token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let replacement = walk_unknown_human_into_pending(&idp, &server).await;
+    assert_eq!(approve().await.status(), StatusCode::CREATED);
+    let revoked = pending_request(&server, "/oauth/continue", &fresh.ticket).await;
+    assert_eq!(revoked.status(), StatusCode::GONE);
+    let status = pending_request(&server, "/oauth/pending/status", &replacement.ticket).await;
+    assert_eq!(support::json(status).await["status"], "ready");
+}
+
+#[tokio::test]
+async fn pending_continuation_expires_with_original_authorization_request() {
+    let idp = support::fake_idp::FakeIdp::start(support::fake_idp::IdpBehaviour::default()).await;
+    let mut config = support::oauth_config(&idp.issuer);
+    config.approval_waitlist = true;
+    config.principals[0].sub = "another-human".into();
+    let clock = support::Clock::at(support::flow::NOW);
+    let server = support::server(Some(config), support::Scopes::all(), Some(clock.clone())).await;
+    let pending = walk_unknown_human_into_pending(&idp, &server).await;
+    clock.advance_seconds(600);
+    let expired = pending_request(&server, "/oauth/continue", &pending.ticket).await;
+    assert_eq!(expired.status(), StatusCode::GONE);
+    let status = pending_request(&server, "/oauth/pending/status", &pending.ticket).await;
+    assert_eq!(support::json(status).await["status"], "expired");
+    assert_eq!(support::flow::count_rows(&server, "principal_waitlist"), 1);
+}
+
+#[tokio::test]
+async fn waiting_tabs_share_a_peer_budget_separate_from_consent() {
+    let server = support::oauth_server_with_clock(support::Clock::at(support::flow::NOW)).await;
+    for _ in 0..mcpmem_oauth::limits::PENDING_PER_WINDOW {
+        let status = pending_request(&server, "/oauth/pending/status", "unknown").await;
+        assert_eq!(status.status(), StatusCode::OK);
+    }
+    let limited = pending_request(&server, "/oauth/continue", "unknown").await;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.headers().contains_key(header::RETRY_AFTER));
+    let consent = post_fields(&server, "/oauth/consent", &[]).await;
+    assert_eq!(consent.status(), StatusCode::BAD_REQUEST);
+    server.clock().advance_seconds(60);
+    let status = pending_request(&server, "/oauth/pending/status", "unknown").await;
+    assert_eq!(support::json(status).await["status"], "expired");
 }

@@ -20,7 +20,7 @@ use mcpmem_oauth::store::LoginRecord;
 #[cfg(feature = "oauth")]
 use mcpmem_oauth::token::TokenError;
 #[cfg(feature = "oauth")]
-use mcpmem_oauth::upstream::{IdentityClaims, Provider, UpstreamError};
+use mcpmem_oauth::upstream::{Provider, UpstreamError};
 use parking_lot::Mutex;
 #[cfg(feature = "oauth")]
 use serde::Deserialize;
@@ -28,6 +28,9 @@ use serde_json::json;
 
 use crate::errors::{MCSError, Result};
 use crate::http::HttpState;
+
+#[cfg(feature = "oauth")]
+mod pending;
 
 /// Everything the OAuth routes share. The clock is a field, not a call to the
 /// wall clock: expiry tests cannot sleep for an hour.
@@ -54,6 +57,8 @@ pub struct OauthState {
     /// The keys the principals file owns. A runtime row whose key is here
     /// is masked: unreachable for login, still listed in the admin API.
     pub(crate) builtin_keys: Arc<std::collections::BTreeSet<(String, String)>>,
+    #[cfg(feature = "oauth")]
+    pending: pending::Sessions,
     pub now_us: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// The upstream provider, discovered on the first authorization request
     /// and kept for the lifetime of the process.
@@ -216,6 +221,27 @@ impl OauthState {
         f(&guard)
     }
 
+    /// Complete a successful admin removal under the same lock as creating or
+    /// consuming a waiting browser's ticket. Re-approving the same identity
+    /// cannot revive a ticket from before dismissal or deletion.
+    #[cfg(feature = "ui")]
+    pub(crate) fn cancel_waiting_after<T, E>(
+        &self,
+        iss: &str,
+        sub: &str,
+        remove: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        #[cfg(feature = "oauth")]
+        {
+            self.pending.cancel_after(iss, sub, remove)
+        }
+        #[cfg(not(feature = "oauth"))]
+        {
+            let _ = (iss, sub);
+            remove()
+        }
+    }
+
     /// Revoke every token family and delete each code and authenticated login
     /// for `principal`. Return the number of revoked families.
     pub fn revoke_principal(&self, principal: &str) -> std::result::Result<usize, String> {
@@ -288,6 +314,8 @@ impl OauthState {
             limits: mcpmem_oauth::limits::Limits::new(),
             #[cfg(feature = "oauth")]
             provider: tokio::sync::OnceCell::new(),
+            #[cfg(feature = "oauth")]
+            pending: pending::Sessions::default(),
             metadata_fetch: default_metadata_fetch(),
         })
     }
@@ -384,6 +412,8 @@ impl OauthState {
     /// there.
     pub fn maintain(&self) -> Maintenance {
         let now_us = (self.now_us)();
+        #[cfg(feature = "oauth")]
+        self.pending.sweep(now_us);
         self.with_store(|store| {
             let evicted = match store.evict_clients(now_us, CLIENT_MAX_IDLE_US) {
                 Ok(evicted) => evicted,
@@ -628,7 +658,7 @@ fn too_many_requests(limiter: &mcpmem_oauth::limits::RateLimiter) -> Response {
 /// route answers 404 when OAuth is off, so a server without OAuth advertises no
 /// authorization server at all.
 ///
-/// The three login routes, the token endpoint and the revocation endpoint are
+/// The login routes, the token endpoint and the revocation endpoint are
 /// absent from a build without the `oauth` feature, and that is their intended
 /// meaning: such a build carries no HTTP client, so it can reach no OpenID
 /// Connect provider, can serve no login, has nothing to ask a human to consent
@@ -656,6 +686,7 @@ pub fn attach(router: Router<HttpState>) -> Router<HttpState> {
     let router = router
         .route("/oauth/authorize", get(authorize))
         .route("/oauth/callback", get(callback))
+        .merge(pending::routes())
         .route("/oauth/consent", post(consent))
         .route("/oauth/token", post(token))
         .route("/oauth/revoke", post(revoke_token));
@@ -1272,37 +1303,15 @@ async fn finish_login(
         Err(e) => return Err(restored(oauth, &login, e.to_string())),
     };
 
-    let principal = match principal_of(oauth, &claims) {
-        Ok(p) => p,
-        Err(e) => {
-            if !oauth.config.approval_waitlist {
-                return Err(e);
-            }
-            // The waitlist is on: record the would-be human and answer
-            // with a pending page instead of a refusal. No token is ever
-            // minted on this path.
-            let name = claims.email.clone().unwrap_or_else(|| claims.sub.clone());
-            let ttl_us = oauth
-                .config
-                .approval_waitlist_ttl_seconds
-                .saturating_mul(1_000_000);
-            oauth
-                .with_principals(|s| {
-                    s.record_waitlist(
-                        &claims.iss,
-                        &claims.sub,
-                        &name,
-                        i64::try_from(ttl_us).unwrap_or(i64::MAX),
-                    )
-                })
-                .map_err(|err| format!("the principals store refused a write: {err}"))?;
-            return Ok(waiting_page(&name));
-        }
-    };
-    // The offered set is decided here, once, because this is where the human
-    // becomes known. It is stored on the login row, so the set the page shows
-    // and the set `mcpmem_oauth::consent::approve` validates against are one
-    // value that cannot drift apart.
+    pending::after_authentication(oauth, login, claims)
+}
+
+#[cfg(feature = "oauth")]
+fn show_consent(
+    oauth: &OauthState,
+    login: LoginRecord,
+    principal: &crate::principals::PrincipalEntry,
+) -> std::result::Result<Response, String> {
     let offered = mcpmem_oauth::consent::offered(&login.scopes, &principal.scope_set());
     if offered.is_empty() {
         // Nothing to consent to. This is a refusal of the login, and it gets
@@ -1318,7 +1327,10 @@ async fn finish_login(
         .map_err(|e| format!("the store refused to read the client: {e}"))?
         .ok_or_else(|| "the client of this login is no longer registered".to_owned())?;
 
-    let page = consent_page(&login, &client, &principal, &offered);
+    if !client.redirect_uris.contains(&login.redirect_uri) {
+        return Err("the redirect URI is no longer registered".to_owned());
+    }
+    let page = consent_page(&login, &client, principal, &offered);
     oauth
         .with_store(|store| {
             store.put_login(&LoginRecord {
@@ -1364,11 +1376,13 @@ fn restored(oauth: &OauthState, login: &LoginRecord, reason: String) -> String {
 #[cfg(feature = "oauth")]
 fn principal_of(
     oauth: &OauthState,
-    claims: &IdentityClaims,
-) -> std::result::Result<crate::principals::PrincipalEntry, String> {
+    store: &crate::runtime_principals::PrincipalsStore,
+    iss: &str,
+    sub: &str,
+) -> std::result::Result<Option<crate::principals::PrincipalEntry>, String> {
     crate::principals::resolve_human(
-        &claims.iss,
-        &claims.sub,
+        iss,
+        sub,
         |iss, sub| {
             oauth
                 .config
@@ -1378,8 +1392,8 @@ fn principal_of(
                 .cloned()
         },
         |iss, sub| {
-            oauth
-                .with_principals(|store| store.get(iss, sub))
+            store
+                .get(iss, sub)
                 .map(|row| {
                     row.map(|row| crate::principals::PrincipalEntry {
                         name: row.name,
@@ -1391,13 +1405,7 @@ fn principal_of(
                 })
                 .map_err(|error| format!("the principals store refused a read: {error}"))
         },
-    )?
-    .ok_or_else(|| {
-        format!(
-            "no principal is registered for {} {}",
-            claims.iss, claims.sub
-        )
-    })
+    )
 }
 
 /// The redirect URI this server registers at the upstream provider. One
@@ -1438,35 +1446,6 @@ fn login_refused() -> Response {
          </body></html>",
     )
         .into_response()
-}
-
-/// The page a would-be user sees while an entry sits on the waitlist.
-/// 200, not the refusal page: the sign-in was understood, it is just not
-/// approved yet.
-#[cfg(feature = "oauth")]
-fn waiting_page(name: &str) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Pending approval</title></head>\
-         <body><h1>Sign-in pending</h1>\
-         <p>{}</p>\
-         <p>An administrator must approve the request before this sign-in can continue.</p></body></html>",
-            html_escape(name)
-        ),
-    )
-        .into_response()
-}
-
-/// Escape the few HTML-significant characters; the name comes from an
-/// upstream identity provider.
-#[cfg(feature = "oauth")]
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 /// What the human sees once the provider has vouched for them: the consent

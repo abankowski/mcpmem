@@ -1,0 +1,47 @@
+<div class="identity">Signed in as <bdi>{{name}}</bdi></div>
+<form method="post" action="continue" class="buttons">
+  <input type="hidden" name="ticket" value="{{ticket}}">
+  <button type="submit" class="btn primary" id="continue" disabled>Continue</button>
+  <noscript><style>#continue { display: none; }</style><button class="btn" type="submit">Check approval</button></noscript>
+</form>
+<script>
+  const form = document.querySelector("form");
+  const button = document.getElementById("continue");
+  const message = document.getElementById("status");
+
+  async function checkApproval() {
+    try {
+      const response = await fetch("pending/status", {
+        method: "POST",
+        body: new URLSearchParams(new FormData(form)),
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+        redirect: "error"
+      });
+      if (response.status === 429) {
+        const seconds = Number(response.headers.get("Retry-After"));
+        message.textContent = "Waiting to check approval again.";
+        window.setTimeout(checkApproval, Math.max(5, seconds || 5) * 1000);
+        return;
+      }
+      const {status} = await response.json();
+      if (status === "expired") {
+        document.getElementById("title").textContent = "Sign-in expired";
+        message.textContent = "Start a new sign-in from the app that brought you here.";
+        return;
+      }
+      if (!response.ok) throw new Error();
+      if (status === "ready") {
+        message.textContent = "Access approved. Continue to review the permissions requested by your app.";
+        button.disabled = false;
+        return;
+      }
+      if (status !== "pending") throw new Error();
+      message.textContent = "Waiting for administrator approval.";
+    } catch {
+      message.textContent = "Could not check approval. Trying again shortly.";
+    }
+    window.setTimeout(checkApproval, 5000);
+  }
+  checkApproval();
+</script>

@@ -1309,6 +1309,13 @@ bounded: an entry expires 24 hours after its first attempt — a retry refreshes
 the name and last-seen time but not the clock — and it holds at most 25
 entries, evicting the least-recently-seen first.
 
+Keep the **Sign-in pending** tab open. When an administrator approves the
+account, **Continue** opens the original app’s consent screen. With JavaScript
+disabled, use **Check approval**. The tab can resume the original sign-in for
+up to ten minutes from its start. After expiry or a server restart, start a
+new connection from the app. A new sign-in also works if a busy server has
+reached its limit of 256 waiting tabs and expired the oldest one.
+
 The three keys, all under `[oauth]`:
 
 | Key | Default | Meaning |
