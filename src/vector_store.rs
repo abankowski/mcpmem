@@ -599,6 +599,13 @@ impl VectorStore {
         let mut matches: Vec<ChunkHit> = Vec::new();
         let mut owner_indices =
             best_only.then(std::collections::HashMap::<(&str, i64), usize>::new);
+        // Resolve the type filter to a set of matching type ids once. Previously
+        // this ran a SQLite EXISTS query for every candidate vector in the
+        // snapshot (an N+1 over the whole search pool); now it is one query plus
+        // in-memory membership tests.
+        let type_filter_ids = filter_type
+            .map(|ftype| self.matching_type_ids(ftype))
+            .transpose()?;
         for sv in &snapshot.vectors {
             if !allow_attachments && sv.owner_kind == OwnerKind::Attachment {
                 continue;
@@ -608,8 +615,8 @@ impl VectorStore {
             {
                 continue;
             }
-            if let Some(ftype) = filter_type
-                && !self.chunk_type_matches(sv.type_id, ftype)?
+            if let Some(ids) = &type_filter_ids
+                && !ids.contains(&sv.type_id)
             {
                 continue;
             }
@@ -671,17 +678,22 @@ impl VectorStore {
         Ok(matches)
     }
 
-    /// Whether the type name of `type_id` equals `ftype` in either dict kind.
-    /// A lookup error propagates: silently dropping chunks from a
-    /// type-filtered search would serve a wrong result as if it were correct.
-    fn chunk_type_matches(&self, type_id: i64, ftype: &str) -> Result<bool> {
+    /// The set of `type_dict` ids whose name is `ftype`. Resolving the filter
+    /// once replaces a per-candidate `EXISTS` query (an N+1 across the snapshot)
+    /// with a single query plus in-memory membership tests. A lookup error
+    /// propagates: silently dropping chunks from a type-filtered search would
+    /// serve a wrong result as if it were correct.
+    fn matching_type_ids(&self, ftype: &str) -> Result<std::collections::HashSet<i64>> {
         let conn = self.db.lock();
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM type_dict WHERE id=?1 AND name=?2)",
-            params![type_id, ftype],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(sqlite_err)
+        let mut stmt = conn
+            .prepare_cached("SELECT id FROM type_dict WHERE name=?1")
+            .map_err(sqlite_err)?;
+        let ids = stmt
+            .query_map(params![ftype], |r| r.get::<_, i64>(0))
+            .map_err(sqlite_err)?
+            .collect::<rusqlite::Result<std::collections::HashSet<i64>>>()
+            .map_err(sqlite_err)?;
+        Ok(ids)
     }
 
     /// Reduce chunk hits to one `(owner_kind, owner_id, best_dist,
