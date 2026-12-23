@@ -157,9 +157,59 @@ fn worktree_of(key: &str) -> Result<PathBuf> {
     Ok(repos_base()?.join(key))
 }
 
+/// Whether `url` is a git remote-helper reference of the form `<transport>::...`
+/// (for example `ext::sh -c ...`, which runs an arbitrary command, or
+/// `fd::`/`transport::`). The transport token is `[A-Za-z][A-Za-z0-9+.-]*`
+/// immediately followed by `::`. Written to avoid flagging an IPv6 literal such
+/// as `ssh://git@[::1]/x`, whose `::` is inside the host, not a transport token.
+fn looks_like_remote_helper(url: &str) -> bool {
+    match url.find("::") {
+        Some(idx) if idx > 0 => {
+            let head = &url[..idx];
+            head.starts_with(|c: char| c.is_ascii_alphabetic())
+                && head
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+        }
+        _ => false,
+    }
+}
+
 fn validate_url(url: &str) -> Result<()> {
-    if url.trim().is_empty() {
+    let url = url.trim();
+    if url.is_empty() {
         return Err(MCSError::InvalidParams("url is required".into()));
+    }
+    // A leading '-' is parsed by git as an option, not a URL (argument injection).
+    if url.starts_with('-') {
+        return Err(MCSError::InvalidParams(
+            "url must not begin with '-'".into(),
+        ));
+    }
+    // Only https and ssh (including the scp-like `git@host:path` form) are handed
+    // to `git clone`. Rejecting everything else keeps an attacker-supplied URL
+    // from selecting a remote helper (`ext::`, which runs a command), `file://`
+    // (local repository read), or a cleartext `http://`/`git://` transport. The
+    // git protocol allowlist in `run_git` enforces the same set as defence in depth.
+    if looks_like_remote_helper(url) {
+        return Err(MCSError::InvalidParams(
+            "url transport not allowed; use an https:// or ssh:// URL".into(),
+        ));
+    }
+    let scheme_ok = match url.split_once("://") {
+        Some((scheme, _)) => {
+            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("ssh")
+        }
+        // No `scheme://`: accept only the scp-like ssh form `host:path`, where the
+        // first colon precedes any slash and is neither first nor last character.
+        None => url
+            .find(':')
+            .is_some_and(|c| c > 0 && c + 1 < url.len() && url[..c].find('/').is_none()),
+    };
+    if !scheme_ok {
+        return Err(MCSError::InvalidParams(
+            "url must be an https:// or ssh:// URL (or git@host:path)".into(),
+        ));
     }
     let without_scheme = url.split("://").nth(1).unwrap_or(url);
     // A bare user name (git@github.com, ssh://git@host) is not a credential;
@@ -328,7 +378,13 @@ fn run_git(
     envs: &[(String, String)],
 ) -> std::result::Result<String, String> {
     let mut cmd = Command::new("git");
-    cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+    // Constrain the transports git may use to the ones `validate_url` accepts, so
+    // a stored URL can never drive a clone/fetch over `ext::` (command execution),
+    // `file://` (local read) or a cleartext protocol, regardless of the host git's
+    // own protocol.allow defaults.
+    cmd.args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh");
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -472,7 +528,7 @@ fn do_clone(key: &str, row: &FullRow, auth: &PreparedAuth) -> std::result::Resul
     std::fs::create_dir_all(parent).map_err(|e| format!("repos base create failed: {e}"))?;
     let url = row.url.clone();
     let target = wt.to_string_lossy().into_owned();
-    run_git(None, &["clone", "--quiet", &url, &target], &auth.envs)?;
+    run_git(None, &["clone", "--quiet", "--", &url, &target], &auth.envs)?;
     Ok(())
 }
 
@@ -742,4 +798,48 @@ fn wipe_inner(key: &str) -> Result<()> {
             .map_err(|e| MCSError::MemoryError(format!("worktree cleanup failed: {e}")))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_url_accepts_https_and_ssh() {
+        for ok in [
+            "https://github.com/owner/repo.git",
+            "HTTPS://github.com/owner/repo",
+            "ssh://git@github.com/owner/repo.git",
+            "ssh://git@[::1]:22/owner/repo.git", // IPv6 literal is not a remote helper
+            "git@github.com:owner/repo.git",     // scp-like ssh form
+            "  https://github.com/owner/repo.git  ", // surrounding whitespace trimmed
+        ] {
+            assert!(validate_url(ok).is_ok(), "should accept {ok:?}");
+        }
+    }
+
+    #[test]
+    fn validate_url_rejects_dangerous_transports() {
+        for bad in [
+            "ext::sh -c 'id'", // remote helper => command execution
+            "ext::sh -c touch /tmp/pwned",
+            "fd::17/foo",                      // another remote helper
+            "file:///etc/passwd",              // local repository read
+            "http://internal/repo.git",        // cleartext
+            "git://github.com/owner/repo.git", // unauthenticated git protocol
+            "--upload-pack=touch /tmp/x",      // argument injection (leading '-')
+            "-oProxyCommand=sh",
+            "",
+            "   ",
+        ] {
+            assert!(validate_url(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_url_still_rejects_embedded_password() {
+        assert!(validate_url("https://user:pass@github.com/owner/repo.git").is_err());
+        // a bare username is not a credential
+        assert!(validate_url("ssh://git@github.com/owner/repo.git").is_ok());
+    }
 }
